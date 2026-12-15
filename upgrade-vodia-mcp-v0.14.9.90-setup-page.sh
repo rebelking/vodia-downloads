@@ -1,0 +1,526 @@
+#!/usr/bin/env bash
+# Vodia MCP v0.14.9.90 - one setup page, invite links, one address for Claude
+#   /setup  sign in with your MCP email: PBX login, Claude address and people
+#   /join   invite and password links (one use, 7 days)
+#   /mcp    one address for everyone; each person's role decides what they can do
+# Existing pages, accounts, tokens and Claude connections keep working.
+#   sudo bash this-script --dry-run   (default, changes nothing)
+#   sudo bash this-script --apply
+set -Eeuo pipefail
+MODE="${1:---dry-run}"
+[[ "$MODE" == "--dry-run" || "$MODE" == "--apply" ]] || { echo "Usage: sudo bash $0 [--dry-run|--apply]" >&2; exit 2; }
+[[ ${EUID} -eq 0 ]] || { echo "Run as root/sudo." >&2; exit 1; }
+APP="${VODIA_MCP_APP_DIR:-/opt/vodia-mcp}"
+FROM_VER="0.14.9.89"; TO_VER="0.14.9.90"
+URL="${VODIA_MCP_LOCAL_URL:-http://127.0.0.1:3100}"
+DB="${VODIA_MCP_DB:-/var/lib/vodia-mcp/auth.db}"
+OLD=(version.js http.js auth.js)
+BACKUP="${VODIA_MCP_BACKUP_ROOT:-/var/backups}/vodia-mcp-v${TO_VER}-setup-page-$(date -u +%Y%m%d-%H%M%S)"
+TMP="$(mktemp -d)"; INSTALLED=0
+finish(){
+  local rc=$?; trap - EXIT
+  if (( INSTALLED && rc != 0 )); then
+    echo "ROLLBACK: restoring v${FROM_VER} files..." >&2
+    for f in "${OLD[@]}"; do cp -a "$BACKUP/$f" "$APP/$f" || true; done
+    rm -rf "$APP/setup-v1.js" "$APP/setup"
+    systemctl restart vodia-mcp || true
+    echo "ROLLED BACK. Backup kept at $BACKUP" >&2
+  fi
+  rm -rf "$TMP"; exit "$rc"
+}
+trap finish EXIT
+fail(){ echo "FAIL: $*" >&2; exit 1; }
+echo "=== Vodia MCP v${TO_VER} - setup page (${MODE#--}) ==="
+echo "[1/5] Check the installed version and files"
+for c in python3 node curl systemctl install; do command -v "$c" >/dev/null 2>&1 || fail "$c is required"; done
+for f in "${OLD[@]}" provider-connections-store-v1.js provider-runtime-bridge-v1.js; do [[ -f "$APP/$f" ]] || fail "missing $APP/$f"; done
+grep -Eq "CONNECTOR_VERSION[[:space:]]*=[[:space:]]*[\"']${FROM_VER//./\\.}[\"']" "$APP/version.js" || fail "expected v${FROM_VER} in $APP/version.js"
+[[ ! -e "$APP/setup-v1.js" && ! -e "$APP/setup" ]] || fail "$APP/setup already exists"
+grep -q credentialsVerifiedAt "$APP/provider-runtime-bridge-v1.js" || fail "the v${FROM_VER} PBX login fix is missing"
+systemctl is-active --quiet vodia-mcp || fail "vodia-mcp is not active"
+systemctl is-active --quiet vodia-provider-connections.path || fail "vodia-provider-connections.path is not active"
+curl -fsS "$URL/health" | grep -q '"oauthEnabled":true' || fail "email sign-in is not enabled on this server"
+echo PASS
+echo "[2/5] Stage the changes - no live changes"
+mkdir "$TMP/setup"
+for f in "${OLD[@]}"; do cp "$APP/$f" "$TMP/$f"; done
+cat > "$TMP/setup-v1.js" <<'FILE1'
+// Vodia MCP setup page: one login for the PBX connection, the Claude address and people.
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { loadProviderConnections, saveProviderConnection } from "./provider-connections-store-v1.js";
+
+const WEB = join(dirname(fileURLToPath(import.meta.url)), "setup");
+const LINK_DAYS = 7;
+const now = () => Math.floor(Date.now() / 1000);
+const sha = (value) => createHash("sha256").update(String(value)).digest("hex");
+class Problem extends Error { constructor(status, message) { super(message); this.status = status; } }
+
+// Signs in to the PBX once. Never logs or returns the password.
+export async function checkPbx({ address, username, password }) {
+  let reply;
+  try {
+    reply = await fetch(`${address}/rest/system/status`, {
+      headers: { authorization: "Basic " + Buffer.from(`${username}:${password}`, "utf8").toString("base64") },
+      redirect: "manual",
+      signal: AbortSignal.timeout(10000),
+    });
+    await reply.body?.cancel();
+  } catch {
+    return { ok: false, reason: "unreachable", message: "We could not reach the PBX at this address. Check the address." };
+  }
+  if (reply.status === 200) return { ok: true, message: "The PBX accepted the login." };
+  if (reply.status === 401 || reply.status === 403) return { ok: false, reason: "refused", message: "We found the PBX, but it refused this login." };
+  return { ok: false, reason: "other", message: `The PBX gave an unexpected answer (HTTP ${reply.status}). Check the address.` };
+}
+
+export function installSetup(app, { auth, audit, express }) {
+  const base = auth.config.publicBase;
+  const db = auth.db;
+  db.exec(`CREATE TABLE IF NOT EXISTS setup_links (
+    id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, email TEXT NOT NULL, role TEXT,
+    user_id TEXT, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER)`);
+
+  const attempts = new Map();
+  function limit(req, name, max) {
+    const key = `${name}:${req.ip}`, time = now();
+    if (attempts.size > 5000) attempts.clear();
+    const recent = (attempts.get(key) || []).filter((at) => at > time - 900);
+    if (recent.length >= max) throw new Problem(429, "Too many tries. Wait 15 minutes, then try again.");
+    attempts.set(key, [...recent, time]);
+  }
+  const active = () => ({
+    address: String(process.env.VODIA_URL || "").replace(/\/+$/, ""),
+    username: process.env.VODIA_USER || "",
+    password: process.env.VODIA_PASS || "",
+  });
+  let lastCheck = null;
+  async function pbxState() {
+    const login = active();
+    const saved = loadProviderConnections().providers?.pbx || {};
+    const restarting = Boolean(saved.credentialsVerifiedAt) &&
+      (saved.baseUrl !== login.address || saved.apiUsername !== login.username || saved.apiPassword !== login.password);
+    if (restarting) return { restarting, ok: false, address: saved.baseUrl, username: saved.apiUsername };
+    // Cached for a minute so reloading the page cannot look like password guessing.
+    if (!lastCheck || lastCheck.at < Date.now() - 60000) lastCheck = { at: Date.now(), ...(await checkPbx(login)) };
+    const { at, ...result } = lastCheck;
+    return { restarting, ...result, address: login.address, username: login.username };
+  }
+  function session(req) {
+    const found = auth.getSession(req);
+    const user = found?.user_id ? auth.getUser(found.user_id) : null;
+    return user?.status === "active" ? { user, csrf: found.csrf_token, raw: found } : null;
+  }
+  function signIn(req, res, userId) {
+    const old = auth.getSession(req);
+    if (old) db.prepare("DELETE FROM browser_sessions WHERE session_hash=?").run(old.session_hash);
+    return auth.createSession(res, userId);
+  }
+  const me = (user, csrf) => ({ csrf, email: user.email, name: user.display_name, admin: user.role === "admin", connectorUrl: `${base}/mcp`, claude: usesClaude(user.id) });
+  const usesClaude = (id) => Boolean(db.prepare("SELECT 1 FROM tokens WHERE user_id=? AND token_type='refresh' AND revoked_at IS NULL AND expires_at>? LIMIT 1").get(id, now()));
+
+  const api = express.Router();
+  const route = (method, path, access, work) => api[method](path, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      if (method === "post" && req.get("origin") !== new URL(base).origin) throw new Problem(403, "Open this page from its own address and try again.");
+      const who = session(req);
+      if (access !== "open") {
+        if (!who) throw new Problem(401, "Please sign in.");
+        if (method === "post" && req.get("x-setup-csrf") !== who.csrf) throw new Problem(403, "Refresh the page and try again.");
+        if (access === "admin" && who.user.role !== "admin") throw new Problem(403, "Only an administrator can do this.");
+      }
+      res.json(await work(req, res, who));
+    } catch (error) {
+      if (!(error instanceof Problem)) console.error("[vodia-mcp] setup request failed:", error?.message || error);
+      res.status(error.status || 500).json({ error: error instanceof Problem ? error.message : "Something went wrong. Try again.", ...(error.reason ? { reason: error.reason } : {}) });
+    }
+  });
+  const log = (event, who, details = {}) => audit(event, { actor: `user:${who.user.id}`, ...details });
+
+  function makeLink({ kind, email, role = null, userId = null, who }) {
+    const token = randomBytes(32).toString("base64url");
+    db.prepare("DELETE FROM setup_links WHERE email=? AND used_at IS NULL").run(email);
+    db.prepare("INSERT INTO setup_links (id,token_hash,kind,email,role,user_id,created_by,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?)")
+      .run(randomUUID(), sha(token), kind, email, role, userId, who.user.id, now(), now() + LINK_DAYS * 86400);
+    // After "#" so the secret never reaches server logs.
+    return { link: `${base}/join#${token}`, email, days: LINK_DAYS };
+  }
+  function openLink(token) {
+    const row = db.prepare("SELECT * FROM setup_links WHERE token_hash=? AND used_at IS NULL AND expires_at>?").get(sha(token || ""), now());
+    if (!row) throw new Problem(410, "This link has expired or was already used. Ask for a new one.");
+    return row;
+  }
+  function person(id) {
+    const user = auth.getUser(String(id));
+    if (!user) throw new Problem(404, "That person no longer exists.");
+    return user;
+  }
+
+  route("get", "/me", "user", (_req, _res, who) => me(who.user, who.csrf));
+  route("post", "/login", "open", (req, res) => {
+    limit(req, "login", 20);
+    const user = auth.authenticate(req.body?.email, req.body?.password);
+    if (!user) throw new Problem(401, "That email or password is not right. After 5 wrong tries, the account locks for 15 minutes.");
+    return me(user, signIn(req, res, user.id).csrf_token);
+  });
+  route("post", "/logout", "user", (_req, _res, who) => {
+    db.prepare("DELETE FROM browser_sessions WHERE session_hash=?").run(who.raw.session_hash);
+    return { ok: true };
+  });
+  route("get", "/state", "admin", async (_req, _res, who) => ({
+    ...me(who.user, who.csrf),
+    pbx: await pbxState(),
+    people: auth.listUsers().map((user) => ({ id: user.id, email: user.email, role: user.role, status: user.status, you: user.id === who.user.id })),
+    invites: db.prepare("SELECT id,email,role FROM setup_links WHERE kind='invite' AND used_at IS NULL AND expires_at>? ORDER BY email").all(now()),
+  }));
+  route("post", "/pbx", "admin", async (req, _res, who) => {
+    limit(req, "pbx", 10);
+    let address;
+    try {
+      const url = new URL(String(req.body?.address || "").trim());
+      if (url.protocol !== "https:" || url.username || url.password) throw new Error();
+      address = url.origin;
+    } catch { throw new Problem(422, "The PBX address must start with https://"); }
+    const username = String(req.body?.username || "").trim(), password = String(req.body?.password || "");
+    if (!username || !password) throw new Problem(422, "Enter the username and password.");
+    const result = await checkPbx({ address, username, password });
+    if (!result.ok) throw Object.assign(new Problem(422, `${result.message} Nothing was saved.`), { reason: result.reason });
+    saveProviderConnection("pbx", { baseUrl: address, apiUsername: username, apiPassword: password, credentialsVerifiedAt: new Date().toISOString() });
+    log("setup_pbx_login_saved", who, { pbx: address });
+    return { ok: true };
+  });
+  route("post", "/invites", "admin", (req, _res, who) => {
+    const email = String(req.body?.email || "").trim().toLowerCase(), role = req.body?.role === "admin" ? "admin" : "viewer";
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) throw new Problem(422, "Enter a valid email address.");
+    if (auth.listUsers().some((user) => user.email === email)) throw new Problem(409, "That person already has an account.");
+    log("setup_invite_created", who, { email, role });
+    return makeLink({ kind: "invite", email, role, who });
+  });
+  route("post", "/invites/:id/cancel", "admin", (req, _res, who) => {
+    db.prepare("DELETE FROM setup_links WHERE id=? AND used_at IS NULL").run(req.params.id);
+    log("setup_invite_cancelled", who, { invite_id: req.params.id });
+    return { ok: true };
+  });
+  route("post", "/people/:id/password-link", "admin", (req, _res, who) => {
+    const user = person(req.params.id);
+    if (user.status !== "active") throw new Problem(409, "Turn this account on first.");
+    log("setup_password_link_created", who, { user_id: user.id });
+    return makeLink({ kind: "password", email: user.email, userId: user.id, who });
+  });
+  route("post", "/people/:id/access", "admin", (req, _res, who) => {
+    const user = person(req.params.id);
+    if (user.id === who.user.id) throw new Problem(409, "You cannot change your own access.");
+    const access = String(req.body?.access || "");
+    if (access === "off") {
+      auth.setUserStatus(user.id, "disabled");
+      db.prepare("DELETE FROM setup_links WHERE user_id=? AND used_at IS NULL").run(user.id);
+    } else if (access === "on") auth.setUserStatus(user.id, "active");
+    else if (access === "viewer" || access === "admin") auth.setUserRole(user.id, access);
+    else throw new Problem(422, "Choose what this person can do.");
+    log("setup_access_changed", who, { user_id: user.id, access });
+    return { ok: true };
+  });
+  route("post", "/join/check", "open", (req) => {
+    limit(req, "join", 30);
+    const row = openLink(req.body?.token);
+    return { kind: row.kind, email: row.email, from: auth.getUser(row.created_by)?.display_name || "Your administrator" };
+  });
+  route("post", "/join/accept", "open", (req, res) => {
+    limit(req, "join", 30);
+    const row = openLink(req.body?.token), password = String(req.body?.password || "");
+    if (password.length < 12) throw new Problem(422, "Use at least 12 characters.");
+    let user;
+    if (row.kind === "password") {
+      if (person(row.user_id).status !== "active") throw new Problem(410, "This account is turned off.");
+      user = auth.resetPassword(row.user_id, password);
+    } else {
+      if (auth.listUsers().some((item) => item.email === row.email)) throw new Problem(409, "This email already has an account. Sign in instead.");
+      user = auth.createUser({ email: row.email, displayName: row.email.split("@")[0], password, role: row.role });
+    }
+    db.prepare("UPDATE setup_links SET used_at=? WHERE id=?").run(now(), row.id);
+    audit("setup_link_used", { actor: `user:${user.id}`, kind: row.kind });
+    return me(user, signIn(req, res, user.id).csrf_token);
+  });
+  api.use((_req, res) => res.status(404).json({ error: "Not found" }));
+
+  app.use(["/setup", "/join", "/setup-assets"], (_req, res, next) => {
+    res.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Cache-Control", "no-cache");
+    next();
+  });
+  app.use("/setup-api", api);
+  app.get(["/setup", "/setup/", "/join", "/join/"], (_req, res) => res.sendFile(join(WEB, "index.html"), { cacheControl: false }));
+  app.use("/setup-assets", express.static(WEB, { index: false, cacheControl: false }));
+}
+FILE1
+cat > "$TMP/setup/index.html" <<'FILE2'
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vodia MCP</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="/setup-assets/styles.css">
+</head>
+<body>
+<header><strong>Vodia MCP</strong><div id="top"></div></header>
+<main id="main"><p class="muted">Loading&hellip;</p></main>
+<noscript>This page needs JavaScript.</noscript>
+<script src="/setup-assets/app.js"></script>
+</body>
+</html>
+FILE2
+cat > "$TMP/setup/styles.css" <<'FILE3'
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:#0c1119;color:#f3f6fa;font:16px/1.5 Inter,system-ui,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:12px 32px;justify-content:space-between;align-items:center;padding:20px 40px;border-bottom:1px solid #2c394d}
+header strong{font-size:20px}#top{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;font-size:15px}
+main{max-width:880px;margin:0 auto;padding:44px 40px 72px}main.narrow{max-width:540px}
+h1{margin:0 0 8px;font-size:34px;line-height:1.2;letter-spacing:-.01em}h2{margin:0;font-size:20px;line-height:1.3}p{margin:0}
+.lead{color:#a9b6c9;font-size:17px;margin-bottom:28px}.muted{color:#a9b6c9;font-size:15px}.small{font-size:14px}
+.card{background:#161e2b;border:1px solid #2c394d;border-radius:16px;padding:28px;margin-bottom:20px}
+.head{display:flex;flex-wrap:wrap;gap:16px;align-items:center}.head>.text{flex:1 1 280px;min-width:0}
+.badge{flex:none;width:36px;height:36px;border-radius:50%;display:grid;place-items:center;font-weight:700;background:#263246}
+.badge.now{background:#d71920}.badge.ok{background:#17382d;color:#4ade9a}.badge.bad{background:#4a2028;color:#ff9a9a}
+form,.stack{display:flex;flex-direction:column;gap:20px}.head+form,.head+.stack,.stack+form{margin-top:24px}.stack:empty{display:none}
+.row{display:flex;flex-wrap:wrap;gap:12px 16px;align-items:flex-end}.row>.grow{flex:1 1 240px;min-width:0}
+label{display:block;font-weight:600;font-size:15px;margin-bottom:8px}
+input,select{width:100%;height:48px;padding:0 14px;border-radius:10px;border:1px solid #51627c;background:#0c1119;color:#f3f6fa;font:400 16px Inter,system-ui,sans-serif}
+.hint{color:#a9b6c9;font-size:14px;margin-top:8px}
+button,.button{display:inline-flex;align-items:center;justify-content:center;min-height:48px;padding:0 22px;border-radius:10px;border:1px solid #51627c;background:transparent;color:#f3f6fa;font:600 16px Inter,system-ui,sans-serif;text-decoration:none;cursor:pointer}
+button.main,.button.main{background:#d71920;border-color:#d71920}button:disabled{opacity:.6;cursor:default}
+button.link{min-height:44px;padding:0 4px;border:0;text-decoration:underline;font-size:15px}
+a{color:#f3f6fa}:focus-visible{outline:3px solid #8ab8ff;outline-offset:2px}
+.msg{border-radius:10px;padding:14px 16px;font-size:15px}.msg.bad{background:#4a2028;color:#ffd0d0}.msg.good{background:#17382d;color:#b8f5d6}.msg.note{background:#0c1119;color:#a9b6c9}.msg b{color:#f3f6fa}
+ul.people{list-style:none;margin:0;padding:0}ul.people li{display:flex;flex-wrap:wrap;gap:4px 16px;align-items:center;padding:10px 0;border-top:1px solid #2c394d}
+ul.people .who{flex:1 1 220px;min-width:0;font-weight:600;overflow-wrap:anywhere}ul.people select{width:180px;height:44px}ul.people .role{width:180px;color:#a9b6c9}
+ol.steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:26px}ol.steps>li{display:flex;gap:16px}ol.steps>li>div:last-child{flex:1;min-width:0}ol.steps h2{font-size:17px;line-height:36px}
+@media(max-width:600px){header{padding:16px 20px}main{padding:28px 20px 56px}h1{font-size:28px}.card{padding:20px}}
+FILE3
+cat > "$TMP/setup/app.js" <<'FILE4'
+const main = document.getElementById("main"), top_ = document.getElementById("top");
+let csrf = "";
+
+function h(tag, props = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (key.startsWith("on")) el.addEventListener(key.slice(2), value);
+    else if (key in el && key !== "list") el[key] = value;
+    else el.setAttribute(key, value);
+  }
+  el.append(...kids.flat().filter((kid) => kid != null && kid !== false));
+  return el;
+}
+async function api(path, body) {
+  let reply;
+  try {
+    reply = await fetch("/setup-api" + path, body === undefined ? { headers: { accept: "application/json" } }
+      : { method: "POST", headers: { "content-type": "application/json", "x-setup-csrf": csrf }, body: JSON.stringify(body) });
+  } catch { throw Object.assign(new Error("The server did not answer. Wait a few seconds, then try again."), { status: 0 }); }
+  const data = await reply.json().catch(() => ({}));
+  if (!reply.ok) throw Object.assign(new Error(data.error || "The server is restarting. Wait a few seconds, then try again."), { status: reply.status, reason: data.reason });
+  if (data.csrf) csrf = data.csrf;
+  return data;
+}
+const show = (narrow, ...kids) => { main.className = narrow ? "narrow" : ""; main.replaceChildren(...kids.flat().filter(Boolean)); };
+const title = (text, lead) => [h("h1", {}, text), h("p", { className: "lead" }, lead)];
+const note = (kind, ...kids) => h("div", { className: "msg " + kind, role: kind === "bad" ? "alert" : "status" }, ...kids);
+let ids = 0;
+function field(label, props, hint) {
+  const id = "f" + ++ids, input = h("input", { id, ...props });
+  return { input, box: h("div", { className: "grow" }, h("label", { htmlFor: id }, label), input, hint && h("div", { className: "hint" }, hint)) };
+}
+// Runs an action from a form or button, shows its error in place, and blocks double clicks.
+async function run(button, spot, busy, work) {
+  const before = button.textContent;
+  button.disabled = true; button.textContent = busy; spot.replaceChildren();
+  try { await work(); } catch (error) {
+    if (error.status === 401 && csrf && error.message === "Please sign in.") return start();
+    spot.replaceChildren(note("bad", error.message), ...(error.reason === "refused" ? [apiHelp()] : []));
+  }
+  button.disabled = false; button.textContent = before;
+}
+function form(fields, label, busy, work, extra) {
+  const button = h("button", { className: "main", type: "submit" }, label), spot = h("div", { className: "stack" });
+  return h("form", { onsubmit: (event) => { event.preventDefault(); run(button, spot, busy, work); } }, ...fields, spot, h("div", { className: "row" }, button, extra));
+}
+const apiHelp = () => note("note", h("b", {}, "Check these on the PBX: "), "the username and password, including capital letters. ",
+  h("b", {}, "API access"), " must be Enabled for this administrator, under Settings, Security. If the account only allows listed addresses, add this server's address too.");
+function copyBox(value, label, button) {
+  const input = h("input", { readOnly: true, value, "aria-label": label }), copy = h("button", { type: "button" }, button);
+  copy.addEventListener("click", async () => {
+    input.select();
+    try { await navigator.clipboard.writeText(value); } catch { document.execCommand("copy"); }
+    copy.textContent = "Copied"; setTimeout(() => { copy.textContent = button; }, 2000);
+  });
+  return h("div", { className: "row" }, h("div", { className: "grow" }, input), copy);
+}
+function signedIn(who) {
+  top_.replaceChildren(h("span", { className: "muted" }, who.email), h("button", { className: "link", type: "button", onclick: async () => { try { await api("/logout", {}); } catch {} csrf = ""; start(); } }, "Sign out"));
+}
+function section(badge, kind, name, text, right, ...body) {
+  return h("section", { className: "card" }, h("div", { className: "head" }, h("div", { className: "badge " + kind, "aria-hidden": "true" }, badge),
+    h("div", { className: "text" }, h("h2", {}, name), h("p", { className: "muted" }, text)), right), ...body);
+}
+const claudeSteps = (who) => h("ol", { className: "steps" }, [
+  ["Copy this address", copyBox(who.connectorUrl, "Connector address", "Copy address")],
+  ["Paste it in Claude", h("p", { className: "muted" }, "Go to Customize, then Connectors. Add a custom connector and paste the address.")],
+  ["Approve", h("p", { className: "muted" }, `Click Connect, then approve. If it asks you to sign in, use ${who.email} and your Vodia MCP password.`)],
+].map(([name, body], index) => h("li", {}, h("div", { className: "badge", "aria-hidden": "true" }, String(index + 1)), h("div", {}, h("h2", {}, name), body))));
+
+function signInPage() {
+  top_.replaceChildren();
+  const email = field("Email", { type: "email", autocomplete: "username", required: true }), password = field("Password", { type: "password", autocomplete: "current-password", required: true });
+  show(true, title("Sign in", "Use your Vodia MCP email and password."), h("div", { className: "card" },
+    form([email.box, password.box], "Sign in", "Signing in\u2026", async () => { await api("/login", { email: email.input.value, password: password.input.value }); await start(); })),
+    h("p", { className: "muted" }, "Forgot your password? Ask the person who invited you for a new password link."));
+  email.input.focus();
+}
+function personPage(who) {
+  signedIn(who);
+  show(false, title(who.claude ? "You\u2019re connected" : "Add Vodia to Claude", who.claude ? "Open a new chat in Claude and ask about your phone system." : "You only do this once."),
+    h("div", { className: "card" }, claudeSteps(who)),
+    h("div", { className: "card stack" }, h("h2", {}, "Then try asking"), ...["Which phones are offline right now?", "List my extensions.", "Show me today\u2019s missed calls."].map((line) => h("p", {}, line)),
+      h("p", { className: "muted" }, "Your account can look things up. To make changes, ask your administrator.")));
+}
+function pbxForm(pbx, cancel) {
+  const address = field("PBX address", { type: "url", value: pbx.address || "", placeholder: "https://pbx.example.com", required: true }, "What you type in your browser to open the PBX.");
+  const username = field("Administrator username", { value: pbx.username || "", autocomplete: "off", required: true }), password = field("Password", { type: "password", autocomplete: "new-password", required: true });
+  return form([address.box, h("div", { className: "row" }, username.box, password.box)], "Test and connect", "Testing\u2026", async () => {
+    await api("/pbx", { address: address.input.value, username: username.input.value, password: password.input.value });
+    await waitForPbx();
+  }, cancel);
+}
+// The server restarts itself after a new login is saved.
+async function waitForPbx() {
+  show(false, title("Connecting\u2026", "The PBX accepted the login. The server is restarting, which takes a few seconds."));
+  for (let i = 0; i < 30; i++) {
+    await new Promise((done) => setTimeout(done, 1500));
+    try { const state = await api("/state"); if (!state.pbx.restarting) return setupPage(state); } catch (error) { if (error.status === 401) return start(); }
+  }
+  show(false, title("This is taking too long", "The login was saved, but the server has not restarted. Restart the vodia-mcp service, then refresh this page."));
+}
+function peopleList(state, refresh, showLink) {
+  const spot = h("div", { className: "stack" });
+  const act = (label, path, body, after) => { const button = h("button", { className: "link", type: "button" }, label); button.addEventListener("click", () => run(button, spot, label, async () => { const result = await api(path, body); await (after ? after(result) : refresh()); })); return button; };
+  const rows = state.people.map((person) => {
+    const path = `/people/${person.id}`, off = person.status !== "active";
+    const role = person.you || person.role === "approver" || off ? h("span", { className: "role" }, off ? "Turned off" : person.role === "admin" ? "Make changes" : person.role === "approver" ? "Approver" : "Look things up")
+      : h("select", { "aria-label": `What ${person.email} can do`, onchange: async (event) => { try { await api(`${path}/access`, { access: event.target.value }); await refresh(); } catch (error) { event.target.value = person.role; spot.replaceChildren(note("bad", error.message)); } } },
+        h("option", { value: "viewer", selected: person.role === "viewer" }, "Look things up"), h("option", { value: "admin", selected: person.role === "admin" }, "Make changes"));
+    return h("li", {}, h("span", { className: "who" }, person.email + (person.you ? " (you)" : "")), role,
+      !off && act("New password link", `${path}/password-link`, {}, showLink), !person.you && act(off ? "Turn on" : "Turn off", `${path}/access`, { access: off ? "on" : "off" }));
+  });
+  const invites = state.invites.map((invite) => h("li", {}, h("span", { className: "who" }, invite.email), h("span", { className: "role" }, "Invited"), act("Cancel invite", `/invites/${invite.id}/cancel`, {})));
+  return h("div", { className: "stack" }, spot, h("ul", { className: "people" }, rows, invites));
+}
+function setupPage(state, link) {
+  signedIn(state);
+  const { pbx } = state, ready = pbx.ok, refresh = async () => setupPage(await api("/state"));
+  const showLink = async (result) => setupPage(await api("/state"), result);
+  let pbxCard;
+  if (ready) {
+    const host = pbx.address.replace("https://", "");
+    const change = h("button", { type: "button", onclick: () => pbxCard.replaceWith(pbxCard = section("1", "now", "Your PBX", "We test the new login before saving it.", null, pbxForm(pbx, h("button", { type: "button", onclick: refresh }, "Cancel")))) }, "Change login");
+    pbxCard = section("\u2713", "ok", "Your PBX", `${host} accepted the login.`, change);
+  } else pbxCard = section(pbx.reason ? "!" : "1", pbx.reason ? "bad" : "now", "Your PBX", pbx.message || "Use your system administrator login.", null, pbx.reason === "refused" && h("div", { className: "stack" }, apiHelp()), pbxForm(pbx));
+  const email = field("Email", { type: "email", required: true, placeholder: "name@company.com" }), roleId = "r" + ++ids;
+  const role = h("select", { id: roleId }, h("option", { value: "viewer" }, "Look things up"), h("option", { value: "admin" }, "Make changes"));
+  const people = [note("note", h("b", {}, "Invite your own team only. "), "Everyone here can see every tenant on this PBX."),
+    link && note("good", h("p", {}, `Send this link to ${link.email}. It works once, for ${link.days} days, and is only shown now.`)), link && copyBox(link.link, "Link to send", "Copy link"),
+    form([h("div", { className: "row" }, email.box, h("div", {}, h("label", { htmlFor: roleId }, "They can"), role))], "Create invite link", "Creating\u2026", async () => showLink(await api("/invites", { email: email.input.value, role: role.value }))),
+    peopleList(state, refresh, showLink)];
+  show(false, title(ready ? (state.claude ? "Everything is connected" : "Your PBX is connected") : "Set up Vodia MCP", ready ? "Come back here to change the PBX login or add people." : "Three parts, all on this page. Start with your PBX."), pbxCard,
+    ready ? section(state.claude ? "\u2713" : "2", state.claude ? "ok" : "now", "Claude", state.claude ? `Connected as ${state.email}. Everyone uses this same address.` : "Add this address in Claude. Everyone uses the same one.", null, h("div", { className: "stack" }, state.claude ? copyBox(state.connectorUrl, "Connector address", "Copy address") : claudeSteps(state)))
+      : section("2", "", "Claude", "Copy one address into Claude. Opens when the PBX is connected."),
+    ready ? section("3", "", "People", "Each person gets a link and chooses their own password.", null, h("div", { className: "stack" }, people)) : section("3", "", "People", "Invite your team. Opens when the PBX is connected."),
+    h("p", { className: "muted" }, h("a", { href: "/admin-connections/" }, "AWS, Microsoft 365 and Cloudflare settings")));
+}
+async function joinPage(token) {
+  top_.replaceChildren();
+  let invite;
+  try { invite = await api("/join/check", { token }); } catch (error) { return show(true, title("This link doesn\u2019t work", error.message), h("a", { className: "button", href: "/setup" }, "Go to sign in")); }
+  const join = invite.kind === "invite", password = field(join ? "Choose a password" : "New password", { type: "password", autocomplete: "new-password", minLength: 12, required: true }, "At least 12 characters.");
+  show(true, title(join ? "Join Vodia MCP" : "Choose a new password", join ? `${invite.from} invited you to use your phone system through Claude.` : "You will need to reconnect Claude afterwards."),
+    h("div", { className: "card" }, form([h("div", {}, h("div", { className: "muted" }, "Your email"), h("div", {}, invite.email)), password.box], join ? "Create my account" : "Save password", "Saving\u2026", async () => {
+      await api("/join/accept", { token, password: password.input.value });
+      history.replaceState(null, "", "/setup"); await start();
+    })));
+  password.input.focus();
+}
+async function start() {
+  const token = location.pathname.startsWith("/join") ? location.hash.slice(1) : "";
+  if (token) return joinPage(token);
+  try { const who = await api("/me"); if (who.admin) setupPage(await api("/state")); else personPage(who); }
+  catch (error) { if (error.status === 401) signInPage(); else show(true, title("Something went wrong", error.message), h("button", { type: "button", onclick: start }, "Try again")); }
+}
+start();
+FILE4
+python3 - "$TMP" "$FROM_VER" "$TO_VER" <<'PY'
+from pathlib import Path
+import sys
+root, old_v, new_v = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+def patch(name, pairs):
+    p = root / name; s = p.read_text()
+    for label, old, new in pairs:
+        if s.count(old) != 1: raise SystemExit(f"PATCH ERROR: {name}: {label}: expected 1 match, found {s.count(old)}")
+        s = s.replace(old, new, 1)
+    p.write_text(s)
+patch("version.js", [("version", old_v, new_v)])
+patch("http.js", [
+("import", 'import { CONNECTOR_VERSION } from "./version.js";', 'import { CONNECTOR_VERSION } from "./version.js";\nimport { installSetup } from "./setup-v1.js";'),
+("scopes", '{ path: "/mcp", scopes: ["mcp:read"] },', '{ path: "/mcp", scopes: ["mcp:read", "mcp:admin"] },'),
+("metadata", 'protectedResourceMetadata(publicBase, "/mcp", ["mcp:read"])', 'protectedResourceMetadata(publicBase, "/mcp", ["mcp:read", "mcp:admin"])'),
+("home", 'app.get("/", (_req, res) => res.redirect(302, "/admin/"));', 'app.get("/", (_req, res) => res.redirect(302, authService ? "/setup" : "/admin/"));\nif (authService) installSetup(app, { auth: authService, audit, express });'),
+("challenge", 'requiredScope: "mcp:read", resourceUrl: `${authConfig.publicBase}/mcp`,', 'requiredScope: "mcp:read", offeredScope: "mcp:read mcp:admin", resourceUrl: `${authConfig.publicBase}/mcp`,'),
+("role access", 'app.post("/mcp", readAuth, async (req, res) => handleMcp(req, res, "read"));',
+'''// One address for everyone: an administrator who approved admin access gets it here too.
+// Static tokens and personal access tokens on /mcp stay read-only.
+function roleAccess(req) {
+  const id = req.vodiaIdentity;
+  return id?.auth_type === "oauth" && id.role === "admin" && id.scopes.includes("mcp:admin") ? "admin" : "read";
+}
+app.post("/mcp", readAuth, async (req, res) => handleMcp(req, res, roleAccess(req)));'''),
+])
+patch("auth.js", [
+("resource scopes", '        : new Set(["mcp:read"]);\n    const desired', '        : new Set(["mcp:read", "mcp:admin"]);\n    const desired'),
+("consent", '''<p class="scope">${escapeHtml(scopes.join(" "))}</p>''', '''<p class="scope">${scopes.includes("mcp:admin") ? "Look things up and make changes" : scopes.includes("mcp:approve") ? "Look things up and approve learned operations" : "Look things up"}</p>'''),
+("middleware", 'accessMode, requiredScope, resourceUrl, legacyTokens, legacyActor })', 'accessMode, requiredScope, offeredScope = requiredScope, resourceUrl, legacyTokens, legacyActor })'),
+("header", 'scope="${requiredScope}"${token', 'scope="${offeredScope}"${token'),
+])
+PY
+for f in version.js http.js auth.js setup-v1.js setup/app.js; do node --check "$TMP/$f" >/dev/null || fail "$f failed the syntax check"; done
+echo PASS
+if [[ "$MODE" == "--dry-run" ]]; then echo "DRY RUN PASSED. Nothing was changed. Run again with --apply to install."; exit 0; fi
+echo "[3/5] Back up"
+mkdir -p "$BACKUP"; chmod 700 "$BACKUP"
+for f in "${OLD[@]}"; do cp -a "$APP/$f" "$BACKUP/$f"; done
+python3 - "$DB" "$BACKUP/auth.db" <<'PY'
+import sqlite3, sys
+a, b = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True), sqlite3.connect(sys.argv[2])
+a.backup(b); b.close(); a.close()
+PY
+chmod 600 "$BACKUP/auth.db"
+echo "PASS: $BACKUP"
+echo "[4/5] Install and restart"
+INSTALLED=1
+install -d -o root -g root -m 0755 "$APP/setup"
+for f in setup-v1.js setup/index.html setup/styles.css setup/app.js "${OLD[@]}"; do install -o root -g root -m 0644 "$TMP/$f" "$APP/$f"; done
+systemctl restart vodia-mcp
+echo PASS
+echo "[5/5] Health check"
+OK=0
+for _ in {1..30}; do
+  if curl -fsS "$URL/health" 2>/dev/null | grep -qF "\"$TO_VER\"" && curl -fsS "$URL/setup" 2>/dev/null | grep -q setup-assets \
+    && [[ "$(curl -s -o /dev/null -w '%{http_code}' "$URL/setup-api/state")" == 401 ]]; then OK=1; break; fi
+  sleep 1
+done
+(( OK )) || fail "the server did not come back healthy on v${TO_VER}"
+INSTALLED=0
+echo PASS
+echo
+echo "v${TO_VER} installed. Open /setup on your MCP domain and sign in with your MCP email."
